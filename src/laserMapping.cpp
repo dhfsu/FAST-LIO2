@@ -37,8 +37,12 @@
 #include <math.h>
 #include <thread>
 #include <fstream>
+#include <iomanip>
 #include <csignal>
 #include <chrono>
+#include <cerrno>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 #include <Python.h>
 #include <so3_math.h>
@@ -73,7 +77,7 @@ double kdtree_incremental_time = 0.0, kdtree_search_time = 0.0, kdtree_delete_ti
 double T1[MAXN], s_plot[MAXN], s_plot2[MAXN], s_plot3[MAXN], s_plot4[MAXN], s_plot5[MAXN], s_plot6[MAXN], s_plot7[MAXN], s_plot8[MAXN], s_plot9[MAXN], s_plot10[MAXN], s_plot11[MAXN];
 double match_time = 0, solve_time = 0, solve_const_H_time = 0;
 int    kdtree_size_st = 0, kdtree_size_end = 0, add_point_size = 0, kdtree_delete_counter = 0;
-bool   runtime_pos_log = false, pcd_save_en = false, time_sync_en = false, extrinsic_est_en = true, path_en = true;
+bool   runtime_pos_log = false, pcd_save_en = false, time_sync_en = false, extrinsic_est_en = true, path_en = true, traj_save_en = false;
 /**************************/
 
 float res_last[100000] = {0.0};
@@ -85,7 +89,7 @@ mutex mtx_buffer;
 condition_variable sig_buffer;
 
 string root_dir = ROOT_DIR;
-string map_file_path, lid_topic, imu_topic;
+string map_file_path, traj_file_path, lid_topic, imu_topic;
 
 double res_mean_last = 0.05, total_residual = 0.0;
 double last_timestamp_lidar = 0, last_timestamp_imu = -1.0;
@@ -139,9 +143,44 @@ nav_msgs::msg::Path path;
 nav_msgs::msg::Odometry odomAftMapped;
 geometry_msgs::msg::Quaternion geoQuat;
 geometry_msgs::msg::PoseStamped msg_body_pose;
+ofstream fout_traj;
 
 shared_ptr<Preprocess> p_pre(new Preprocess());
 shared_ptr<ImuProcess> p_imu(new ImuProcess());
+
+bool ensure_directory(const string &dir)
+{
+    if (dir.empty()) return true;
+
+    string current;
+    if (dir[0] == '/') current = "/";
+
+    size_t start = dir[0] == '/' ? 1 : 0;
+    while (start <= dir.size())
+    {
+        size_t end = dir.find('/', start);
+        string part = dir.substr(start, end - start);
+        if (!part.empty())
+        {
+            if (!current.empty() && current.back() != '/') current += "/";
+            current += part;
+            if (mkdir(current.c_str(), 0755) != 0 && errno != EEXIST)
+            {
+                return false;
+            }
+        }
+        if (end == string::npos) break;
+        start = end + 1;
+    }
+    return true;
+}
+
+bool ensure_file_directory(const string &file_path)
+{
+    size_t slash_pos = file_path.find_last_of('/');
+    if (slash_pos == string::npos) return true;
+    return ensure_directory(file_path.substr(0, slash_pos));
+}
 
 void SigHandle(int sig)
 {
@@ -165,6 +204,18 @@ inline void dump_lio_state_to_log(FILE *fp)
     fprintf(fp, "%lf %lf %lf ", state_point.grav[0], state_point.grav[1], state_point.grav[2]); // Bias_a  
     fprintf(fp, "\r\n");  
     fflush(fp);
+}
+
+void save_odometry_to_tum(const nav_msgs::msg::Odometry &odom)
+{
+    if (!traj_save_en || !fout_traj.is_open()) return;
+
+    const auto &p = odom.pose.pose.position;
+    const auto &q = odom.pose.pose.orientation;
+    fout_traj << fixed << setprecision(9)
+              << get_time_sec(odom.header.stamp) << " "
+              << p.x << " " << p.y << " " << p.z << " "
+              << q.x << " " << q.y << " " << q.z << " " << q.w << "\n";
 }
 
 void pointBodyToWorld_ikfom(PointType const * const pi, PointType * const po, state_ikfom &s)
@@ -632,6 +683,7 @@ void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPt
     odomAftMapped.header.stamp = get_ros_time(lidar_end_time);
     set_posestamp(odomAftMapped.pose);
     pubOdomAftMapped->publish(odomAftMapped);
+    save_odometry_to_tum(odomAftMapped);
     auto P = kf.get_P();
     for (int i = 0; i < 6; i ++)
     {
@@ -831,6 +883,8 @@ public:
         this->declare_parameter<bool>("mapping.extrinsic_est_en", true);
         this->declare_parameter<bool>("pcd_save.pcd_save_en", false);
         this->declare_parameter<int>("pcd_save.interval", -1);
+        this->declare_parameter<bool>("traj_save.traj_save_en", false);
+        this->declare_parameter<string>("traj_save.traj_file_path", "");
         this->declare_parameter<vector<double>>("mapping.extrinsic_T", vector<double>());
         this->declare_parameter<vector<double>>("mapping.extrinsic_R", vector<double>());
 
@@ -867,6 +921,8 @@ public:
         this->get_parameter_or<bool>("mapping.extrinsic_est_en", extrinsic_est_en, true);
         this->get_parameter_or<bool>("pcd_save.pcd_save_en", pcd_save_en, false);
         this->get_parameter_or<int>("pcd_save.interval", pcd_save_interval, -1);
+        this->get_parameter_or<bool>("traj_save.traj_save_en", traj_save_en, false);
+        this->get_parameter_or<string>("traj_save.traj_file_path", traj_file_path, "");
         this->get_parameter_or<vector<double>>("mapping.extrinsic_T", extrinT, vector<double>());
         this->get_parameter_or<vector<double>>("mapping.extrinsic_R", extrinR, vector<double>());
 
@@ -907,6 +963,33 @@ public:
         // FILE *fp;
         string pos_log_dir = root_dir + "/Log/pos_log.txt";
         fp = fopen(pos_log_dir.c_str(),"w");
+
+        if (traj_save_en)
+        {
+            if (traj_file_path.empty())
+            {
+                traj_file_path = root_dir + "/Log/trajectory_tum.txt";
+            }
+            if (!ensure_file_directory(traj_file_path))
+            {
+                RCLCPP_ERROR(this->get_logger(), "Failed to create trajectory directory for %s", traj_file_path.c_str());
+                traj_save_en = false;
+            }
+            else
+            {
+                fout_traj.open(traj_file_path, ios::out);
+                if (fout_traj.is_open())
+                {
+                    fout_traj << "# timestamp tx ty tz qx qy qz qw\n";
+                    RCLCPP_INFO(this->get_logger(), "Saving TUM trajectory to %s", traj_file_path.c_str());
+                }
+                else
+                {
+                    RCLCPP_ERROR(this->get_logger(), "Failed to open trajectory file %s", traj_file_path.c_str());
+                    traj_save_en = false;
+                }
+            }
+        }
 
         // ofstream fout_pre, fout_out, fout_dbg;
         fout_pre.open(DEBUG_FILE_DIR("mat_pre.txt"),ios::out);
@@ -951,6 +1034,7 @@ public:
     {
         fout_out.close();
         fout_pre.close();
+        if (fout_traj.is_open()) fout_traj.close();
         fclose(fp);
     }
 
